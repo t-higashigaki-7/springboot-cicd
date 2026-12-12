@@ -1,0 +1,126 @@
+# Spring Boot アプリをビルドし、EC2 にブルーグリーンでデプロイする
+#
+# 流れ: ビルド・テスト → jar を S3 にアップロード → SSM Run Command で
+#       EC2 上の deploy.sh を実行（空いている側のポートで起動 → ヘルスチェック → nginx 切り替え）
+#
+# 事前に GitHub の Settings > Secrets and variables > Actions > Variables に以下を登録する
+#   AWS_REGION       例: ap-northeast-1
+#   AWS_ROLE_ARN     例: arn:aws:iam::123456789012:role/github-actions-deploy
+#   S3_BUCKET        例: myapp-deploy-artifacts
+#   EC2_INSTANCE_ID  例: i-0123456789abcdef0
+
+name: Build and Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "deploy = 最新コミットをデプロイ / rollback = 直前のバージョンに戻す"
+        type: choice
+        options: [deploy, rollback]
+        default: deploy
+
+# 同時に複数のデプロイが走らないようにする（実行中のデプロイは中断しない）
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'push' || inputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      - name: Build and test
+        # コミット ID の先頭 7 桁を画面に表示するために渡す
+        run: mvn -B -ntp verify -Dgit.commit="${GITHUB_SHA::7}"
+
+      - name: Pick the executable jar
+        id: jar
+        run: |
+          JAR=""
+          for f in target/*.jar; do
+            case "$f" in *-plain.jar) continue ;; esac
+            [ -f "$f" ] && JAR="$f" && break
+          done
+          if [ -z "$JAR" ]; then
+            echo "::error::target/ に jar が見つかりません"
+            exit 1
+          fi
+          cp "$JAR" app.jar
+          echo "Built: $JAR"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-jar
+          path: app.jar
+          retention-days: 7
+
+  deploy:
+    needs: build
+    if: github.event_name == 'push' || inputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write   # OIDC で AWS のロールを引き受けるために必要
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-jar
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Upload jar to S3
+        id: upload
+        run: |
+          KEY="releases/${GITHUB_SHA}/app.jar"
+          aws s3 cp app.jar "s3://${{ vars.S3_BUCKET }}/${KEY}"
+          echo "s3_uri=s3://${{ vars.S3_BUCKET }}/${KEY}" >> "$GITHUB_OUTPUT"
+
+      - name: Run deploy.sh on EC2 via SSM
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          S3_URI: ${{ steps.upload.outputs.s3_uri }}
+        run: bash .github/scripts/ssm-run.sh "$S3_URI"
+
+  rollback:
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'rollback'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Run deploy.sh rollback on EC2 via SSM
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+        run: bash .github/scripts/ssm-run.sh rollback

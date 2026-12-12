@@ -1,0 +1,20 @@
+spring:
+  application:
+    name: hello-deploy
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
+
+# Maven のビルド時に埋め込まれる（@...@ は spring-boot-starter-parent のリソースフィルタで置換）
+app:
+  version: "@project.version@"
+  commit: "@git.commit@"
+
+server:
+  port: 8080            # EC2 では systemd が --server.port=8081 / 8082 で上書きする
+  shutdown: graceful    # 停止時に処理中のリクエストを最後まで処理する
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health   # deploy.sh のヘルスチェック（/actuator/health）用

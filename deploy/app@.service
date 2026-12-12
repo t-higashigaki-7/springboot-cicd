@@ -1,0 +1,22 @@
+# /etc/systemd/system/app@.service
+# %i にポート番号が入る（app@8081 / app@8082）
+[Unit]
+Description=Spring Boot application (port %i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=app
+Group=app
+WorkingDirectory=/opt/app/%i
+EnvironmentFile=/etc/app/app.env
+# 127.0.0.1 だけで待ち受け、外からは nginx 経由でのみアクセスさせる
+ExecStart=/usr/bin/java $JAVA_OPTS -jar /opt/app/%i/app.jar --server.port=%i --server.address=127.0.0.1
+# SIGTERM で終了したときの終了コード 143 を正常終了とみなす
+SuccessExitStatus=143
+TimeoutStopSec=40
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
